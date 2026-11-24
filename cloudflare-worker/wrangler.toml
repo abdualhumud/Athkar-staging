@@ -20,3 +20,4 @@ id = "84e57d17e41140f18209f5c2738b89af"
 # wrangler secret put WHATSAPP_PHONE_ID     ← Meta Phone Number ID
 # wrangler secret put WEBHOOK_VERIFY_TOKEN  ← Any random string
 # wrangler secret put ALLOWED_ORIGIN        ← https://staging.athkarr.com (staging) or https://athkarr.com (production)
+# wrangler secret put APP_SECRET            ← Meta App Secret (verifies webhook signatures)

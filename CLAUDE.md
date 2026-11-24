@@ -49,7 +49,7 @@ jawamie-douaa/
 daily-wird/
   index.html          — Daily Wird: 4 Quranic surahs + 3 hadith adhkar
 sabah-masa/
-  index.html          — Morning & Evening Adhkar: 16 cards
+  index.html          — Morning & Evening Adhkar: 17 cards
 mazeed/
   index.html          — [STAGING] More Adhkar: 8 SPA category cards (staging-only)
 wird.html             — Redirect stub → /daily-wird/
@@ -263,7 +263,8 @@ const ADHKAR_MAX = {
   sm1:1, sm2:1, sm3:1, sm4:10,
   sm5:1, sm6:3, sm7:3, sm8:3,
   sm9:7, sm10:100, sm11:1, sm12:1,
-  sm13:3, sm14:3, sm15:3, sm16:3
+  sm13:3, sm14:3, sm15:3, sm16:3,
+  sm17:1   // آخر آيتين من البقرة (البخاري 5009 / مسلم 807)
 };
 ```
 
@@ -500,3 +501,16 @@ If `index.lock` error appears: find and remove stale lock with `find /c/Users/..
 Staging overlay commit `d65a4c4` ("Fix header layout") explicitly introduces `href="/daily-wird/"` in its diff. When rebased on top of any commit that already has `/sabah-masa/`, this causes a conflict or duplicate `header-bottom`.
 
 **Resolution**: Staging overlay commit `1776edb` ("Fix: remove duplicate header-bottom") is a permanent staging overlay that applies AFTER `d65a4c4` and removes the duplicate. This commit must always be present in the `staging` branch after any rebase.
+
+
+---
+
+## Security & Hardening Notes (2026-11 audit — [STAGING])
+
+- **localStorage** access is wrapped in `try/catch` on every page (blocked storage / private mode no longer breaks rendering).
+- **`_headers`**: `Content-Type: text/html` is scoped to HTML routes only (never `/*`, which would hit `sw.js`/`manifest.json`/`icon.svg`). A header CSP adds `frame-ancestors 'none'`, `base-uri`, `object-src`, `form-action`.
+- **Deploy workflow** publishes a clean `dist/` (web files only). `CLAUDE.md`, `cloudflare-worker/`, `.github/` are never served.
+- **Service worker** `athkar-v4`: caches `/mazeed/`, installs per-asset, caches only successful same-origin responses.
+- **Worker**: subscribe/unsubscribe require `Origin === ALLOWED_ORIGIN`; body size cap; E.164 regex without leading zero; webhook verifies `X-Hub-Signature-256` when secret `APP_SECRET` is set (`wrangler secret put APP_SECRET`); constant-time verify-token compare; cron decides morning/evening from `event.cron`.
+- **Open item**: subscription has no phone-ownership verification (OTP) — anyone can subscribe a number they don't own.
+- `mazeed/index.html` has `noindex` (staging); remove it only when promoting deliberately.

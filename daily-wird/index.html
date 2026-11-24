@@ -1043,7 +1043,7 @@ function applyFont() {
   document.getElementById('font-label').textContent = f.label;
   document.getElementById('font-up').disabled   = (fontIdx === FONT_SIZES.length - 1);
   document.getElementById('font-down').disabled = (fontIdx === 0);
-  localStorage.setItem('athkar-font', fontIdx);
+  try { localStorage.setItem('athkar-font', fontIdx); } catch (e) {}
 }
 document.getElementById('font-up').addEventListener('click', () => {
   if (fontIdx < FONT_SIZES.length - 1) { fontIdx++; applyFont(); }
@@ -1070,7 +1070,7 @@ function applyTheme() {
   // Sync color swatches
   document.getElementById('swatch-cream').classList.toggle('active', !isDark);
   document.getElementById('swatch-dark').classList.toggle('active', isDark);
-  localStorage.setItem('athkar-theme', isDark ? 'dark' : 'cream');
+  try { localStorage.setItem('athkar-theme', isDark ? 'dark' : 'cream'); } catch (e) {}
 }
 document.getElementById('theme-toggle').addEventListener('click', () => {
   isDark = !isDark;
@@ -1097,11 +1097,11 @@ backBtn.addEventListener('click', () => {
 // ──────────────────────────────────
 // RESTORE PREFERENCES (shared with main page)
 // ──────────────────────────────────
-const savedFont = parseInt(localStorage.getItem('athkar-font'));
+let savedFont = NaN, savedTheme = null;
+try { savedFont = parseInt(localStorage.getItem('athkar-font')); savedTheme = localStorage.getItem('athkar-theme'); } catch (e) {}
 if (!isNaN(savedFont) && savedFont >= 0 && savedFont < FONT_SIZES.length) {
   fontIdx = savedFont;
 }
-const savedTheme = localStorage.getItem('athkar-theme');
 if (savedTheme === 'dark') { isDark = true; }
 
 applyFont();

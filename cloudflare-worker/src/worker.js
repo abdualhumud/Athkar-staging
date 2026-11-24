@@ -6,6 +6,7 @@
  *   WHATSAPP_PHONE_ID     — Meta Phone Number ID
  *   WEBHOOK_VERIFY_TOKEN  — Any random string for Meta webhook verification
  *   ALLOWED_ORIGIN        — https://staging.athkarr.com  OR  https://athkarr.com
+ *   APP_SECRET            — Meta App Secret; used to verify X-Hub-Signature-256 on webhook POSTs
  *
  * KV Binding:
  *   SUBSCRIBERS           — namespace bound in wrangler.toml
@@ -31,6 +32,7 @@ function corsHeaders(origin, allowed) {
     'Access-Control-Allow-Methods': 'POST, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type',
     'Access-Control-Max-Age': '86400',
+    'Vary': 'Origin',
   };
 }
 
@@ -38,8 +40,47 @@ function corsHeaders(origin, allowed) {
 function json(data, status = 200, extra = {}) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { 'Content-Type': 'application/json', ...extra },
+    headers: {
+      'Content-Type': 'application/json',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      ...extra,
+    },
   });
+}
+
+// ── Security helpers ──────────────────────────────────────────────────────────
+const MAX_BODY_BYTES = 2048;
+const PHONE_RE = /^\+[1-9]\d{6,14}$/;
+
+// Constant-time string comparison
+function safeEqual(a, b) {
+  const enc = new TextEncoder();
+  const x = enc.encode(String(a));
+  const y = enc.encode(String(b));
+  let diff = x.length ^ y.length;
+  const n = Math.max(x.length, y.length);
+  for (let i = 0; i < n; i++) diff |= (x[i] || 0) ^ (y[i] || 0);
+  return diff === 0;
+}
+
+// Read a small JSON body; returns null if too large or invalid
+async function readJson(request) {
+  const raw = await request.text();
+  if (raw.length > MAX_BODY_BYTES) return null;
+  try { return JSON.parse(raw); } catch { return null; }
+}
+
+// Verify Meta's X-Hub-Signature-256 header (HMAC-SHA256 of raw body)
+async function verifyMetaSignature(rawBody, header, secret) {
+  if (!header || !header.startsWith('sha256=')) return false;
+  const key = await crypto.subtle.importKey(
+    'raw', new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(rawBody));
+  const hex = [...new Uint8Array(sig)].map(b => b.toString(16).padStart(2, '0')).join('');
+  return safeEqual(hex, header.slice(7));
 }
 
 // ── Send a WhatsApp template message ─────────────────────────────────────────
@@ -105,11 +146,12 @@ async function getActiveSubscribers(env) {
 
 // ── Scheduled handler (cron) ─────────────────────────────────────────────────
 async function handleScheduled(event, env) {
-  const utcHour = new Date().getUTCHours();
-
-  // 04:00 UTC → 07:00 Riyadh (morning)
-  // 13:00 UTC → 16:00 Riyadh (evening)
-  const isMorning = utcHour === 4;
+  // 04:00 UTC → 07:00 Riyadh (morning)   cron "0 4 * * *"
+  // 13:00 UTC → 16:00 Riyadh (evening)   cron "0 13 * * *"
+  // Decide from the cron expression that fired, not the wall clock (delays can shift the hour)
+  const isMorning = event && event.cron
+    ? event.cron === '0 4 * * *'
+    : new Date().getUTCHours() < 9;
   const template = isMorning ? MORNING_TEMPLATE : EVENING_TEMPLATE;
   const url = isMorning ? MORNING_URL : EVENING_URL;
 
@@ -138,28 +180,29 @@ async function handleRequest(request, env) {
 
   // ── POST /api/subscribe ────────────────────────────────────────────────────
   if (url.pathname === '/api/subscribe' && request.method === 'POST') {
-    let body;
-    try {
-      body = await request.json();
-    } catch {
-      return json({ error: 'invalid JSON' }, 400, cors);
+    // Browser requests must come from the site itself
+    if (!env.ALLOWED_ORIGIN || origin !== env.ALLOWED_ORIGIN) {
+      return json({ error: 'forbidden' }, 403);
     }
+    const body = await readJson(request);
+    if (!body || typeof body !== 'object') return json({ error: 'invalid JSON' }, 400, cors);
 
-    const phone   = (body.phone   || '').trim();
-    const consent = body.consent  === true;
+    const phone   = typeof body.phone === 'string' ? body.phone.trim() : '';
+    const consent = body.consent === true;
 
-    // E.164 validation: + followed by 7–15 digits
-    if (!phone.match(/^\+\d{7,15}$/) || !consent) {
+    // E.164 validation: + followed by 7–15 digits (no leading zero)
+    if (!PHONE_RE.test(phone) || !consent) {
       return json({ error: 'رقم غير صحيح أو الموافقة مفقودة' }, 400, cors);
     }
 
     const key      = `sub:${phone}`;
     const existing = await env.SUBSCRIBERS.get(key);
     if (existing) {
-      const rec = JSON.parse(existing);
-      if (rec.active) {
-        return json({ status: 'already_subscribed' }, 200, cors);
-      }
+      try {
+        if (JSON.parse(existing).active) {
+          return json({ status: 'already_subscribed' }, 200, cors);
+        }
+      } catch (_) { /* corrupt record — overwrite below */ }
     }
 
     await env.SUBSCRIBERS.put(key, JSON.stringify({
@@ -173,15 +216,14 @@ async function handleRequest(request, env) {
 
   // ── POST /api/unsubscribe ──────────────────────────────────────────────────
   if (url.pathname === '/api/unsubscribe' && request.method === 'POST') {
-    let body;
-    try {
-      body = await request.json();
-    } catch {
-      return json({ error: 'invalid JSON' }, 400, cors);
+    if (!env.ALLOWED_ORIGIN || origin !== env.ALLOWED_ORIGIN) {
+      return json({ error: 'forbidden' }, 403);
     }
+    const body = await readJson(request);
+    if (!body || typeof body !== 'object') return json({ error: 'invalid JSON' }, 400, cors);
 
-    const phone = (body.phone || '').trim();
-    if (!phone.match(/^\+\d{7,15}$/)) {
+    const phone = typeof body.phone === 'string' ? body.phone.trim() : '';
+    if (!PHONE_RE.test(phone)) {
       return json({ error: 'رقم غير صحيح' }, 400, cors);
     }
 
@@ -195,31 +237,42 @@ async function handleRequest(request, env) {
     const token     = url.searchParams.get('hub.verify_token');
     const challenge = url.searchParams.get('hub.challenge');
 
-    if (mode === 'subscribe' && token === env.WEBHOOK_VERIFY_TOKEN) {
-      return new Response(challenge, { status: 200 });
+    if (mode === 'subscribe' && env.WEBHOOK_VERIFY_TOKEN && token && safeEqual(token, env.WEBHOOK_VERIFY_TOKEN)) {
+      return new Response(challenge || '', { status: 200, headers: { 'Content-Type': 'text/plain' } });
     }
     return new Response('Forbidden', { status: 403 });
   }
 
   // ── POST /api/webhook — Incoming WhatsApp messages ─────────────────────────
   if (url.pathname === '/api/webhook' && request.method === 'POST') {
+    const raw = await request.text();
+    if (raw.length > 65536) return new Response('ok', { status: 200 });
+
+    // Reject forged payloads when the app secret is configured
+    if (env.APP_SECRET) {
+      const ok = await verifyMetaSignature(raw, request.headers.get('X-Hub-Signature-256'), env.APP_SECRET);
+      if (!ok) return new Response('Forbidden', { status: 403 });
+    } else {
+      console.warn('[webhook] APP_SECRET not set — signature NOT verified');
+    }
+
     let payload;
     try {
-      payload = await request.json();
+      payload = JSON.parse(raw);
     } catch {
       return new Response('ok', { status: 200 });
     }
 
     try {
       const msg = payload?.entry?.[0]?.changes?.[0]?.value?.messages?.[0];
-      if (msg?.type === 'text') {
-        const text = (msg.text?.body || '').trim();
+      if (msg?.type === 'text' && /^\d{7,15}$/.test(String(msg.from))) {
+        const text = (msg.text?.body || '').trim().toLowerCase();
         const from = '+' + msg.from;
 
         // Auto-unsubscribe on keywords
-        if (['إلغاء', 'stop', '0', 'الغاء'].includes(text.toLowerCase())) {
+        if (['إلغاء', 'stop', '0', 'الغاء'].includes(text)) {
           await env.SUBSCRIBERS.delete(`sub:${from}`);
-          console.log(`[webhook] Unsubscribed ${from}`);
+          console.log('[webhook] Unsubscribed a subscriber');
         }
       }
     } catch (_) {}
